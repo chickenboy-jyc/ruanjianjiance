@@ -1,0 +1,185 @@
+#!/usr/bin/env node
+// 自测：这个工具自己也要有回归测试。
+// 断言见下，任何一条不过就退出码 1。分四组：
+//   1) 已知 bug 必须被报出来，而且必须是 critical（不能降级成"提示"）
+//   2) 全部写对的代码必须 0 处（假阳性守住）
+//   3) 基线机制必须能把旧问题吃掉、只报新增
+//   4) 基线读不出来 / 版本不对，必须在 CLI 层挡住，不许漏到扫描层去抛
+//   5) 外部检查器适配层：shim 绕路、stderr 归因、正则标志集
+//
+// 第四组是补洞加的（2026-12-11）。v1→v2 升那次，引擎侧的版本检查跟着回填进了
+// 这个仓库，但 CLI 侧的挡板留在了 dsh-agent —— 结果这里跑自己的 baseline.json
+// 会打一句 `scan failed: 基线的指纹格式是 v1…`、退出码 2（和"扫描起不来"同码），
+// 而且重建指令写的是 bin/checkup.mjs，那个文件根本不在本仓库。
+//
+// 第五组同一天加的：external.mjs 里通用的那两段（shim 绕路 / npm 权限归因）
+// 刚从 dsh-agent 摘回来，而"搬过来没验证"等于没搬 —— 它失败起来是完全安静的
+// （返回 null → 放弃第二条路 → 灯继续灰，没有任何报错）。
+
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { scan, buildBaseline } from '../lib/engine.mjs';
+import { literalType } from '../lib/scan.mjs';
+import { shimTarget, stderrHint } from '../lib/external.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(HERE, '..');
+const BUG = path.join(ROOT, 'fixtures', 'bug-sample.mjs');
+const CLEAN = path.join(ROOT, 'fixtures', 'clean-sample.mjs');
+
+let failed = 0;
+let total = 0;
+const check = (name, cond, detail = '') => {
+  total++;
+  console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
+  if (!cond) failed++;
+};
+
+const bug = await scan([BUG]);
+const tm = bug.findings.filter(f => f.rule === 'type-misuse');
+check('已知 bug 被抓到', tm.length >= 1, `type-misuse ${tm.length} 处`);
+check('已知 bug 定级为阻断', tm.every(f => f.severity === 'critical'));
+check('报的是 `_isSale7` 那条', tm.some(f => /_isSale7/.test(f.message + f.evidence)));
+
+const sc = bug.findings.filter(f => f.rule === 'silent-catch');
+check('空 catch 被抓到', sc.some(f => /空 catch/.test(f.message)));
+// 措辞会随判据升级而变（原来写"断链"，现在按后果分成静默/伪装/破坏三类）。
+// 所以断言盯**后果分类**，不盯某句话：这里要的是"失败被兜成一个看起来正常的值"。
+check('catch 里 return 被抓到', sc.some(f => /兜成/.test(f.message) && f.severity === 'high'),
+  sc.map(f => `${f.line}/${f.severity}/${f.message.slice(0, 12)}`).join(' | '));
+// ── 无界缓存：这里必须锁档位，不能只数"有没有"（2026-12-11 修）──────
+//
+// 原来写的是 `bug.findings.some(f => f.rule === 'unbounded-cache')` ——
+// 只数命中条数，不看 severity。实测代价：规则从"不分档"改成"按写入点分档"后，
+// fixtures 里那个 `_dispPriceCache`（模块级 Map、写入点在普通函数 setDispPrice 里）
+// 从 high 降成了 medium，**这条断言照样 PASS**。
+//
+// 判据改了、结论档位变了，测试一点反应都没有 —— 那它就不是在测判据，
+// 只是在测"函数有没有返回数组"。
+//
+// 所以这里改成两层：
+//   ① 这个样本现在的正确档位是 medium（写入点不在请求上下文里）
+//   ② 请求上下文里的无界缓存**必须**是 high（用内联样本，不依赖 fixtures）
+// 两层都锁住，"规则整体降档"和"规则整体升档"才都会被发现。
+const uc = bug.findings.filter(f => f.rule === 'unbounded-cache');
+check('无界缓存被抓到', uc.length >= 1, uc.map(f => `${f.line}/${f.severity}`).join(' | '));
+check('无界缓存：模块级纯缓存是 medium（写入点不在请求处理里，不该判死）',
+  uc.every(f => f.severity === 'medium'), uc.map(f => `${f.line}/${f.severity}`).join(' | '));
+
+// 请求上下文里的无界缓存必须是 high —— 这条是"分档有没有真的分"的唯一证据。
+// 内联样本而不是塞进 fixtures：fixtures 是"已知 bug 的样本集"，
+// 往里加东西会牵动基线往返那两条断言，而这里要验的是一个纯规则行为。
+{
+  const { run } = await import('../rules/unbounded-cache.mjs').then(m => m).catch(() => ({}));
+  const probeSrc = [
+    'const attempts = new Map();',
+    'app.post("/login", (req, res) => {',
+    '  attempts.set(req.body.phone, 1);',
+    '  res.json({ ok: 1 });',
+    '});',
+  ].join('\n');
+  const probeDir = fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'shipcheck-uc-'));
+  const probeFile = path.join(probeDir, 'probe.js');
+  fs.writeFileSync(probeFile, probeSrc);
+  const pr = await scan([probeFile]);
+  const ph = pr.all.filter(f => f.rule === 'unbounded-cache' && f.severity === 'high');
+  check('无界缓存：写在请求处理里的必须是 high（分档真的分了）',
+    ph.length >= 1, pr.all.filter(f => f.rule === 'unbounded-cache').map(f => f.severity).join(' | ') || '无命中');
+  void run;
+  fs.rmSync(probeDir, { recursive: true, force: true });
+}
+check('巨型函数被抓到', bug.findings.some(f => f.rule === 'runaway-function'));
+
+const clean = await scan([CLEAN]);
+check('写对的代码 0 处', clean.summary.total === 0, `实际 ${clean.summary.total} 处`);
+
+// 基线往返
+const bl = buildBaseline(bug.all);
+const again = await scan([BUG], { baseline: bl });
+check('基线把所有旧问题吃掉', again.findings.length === 0, `剩余 ${again.findings.length} 处`);
+
+// 基线只拦新增：把两份样例一起扫，注释样例（clean）没进基线 → 应报 0 新增
+const two = await scan([BUG, CLEAN], { baseline: bl });
+check('基线不影响另一个干净文件', two.findings.filter(f => /clean-sample/.test(f.file)).length === 0);
+
+// ── 基线挡板（第四组）────────────────────────────────────────────
+//
+// 这里必须起子进程，不能直接调 scan()：要验的正是"退出码是多少、人看到哪句话"，
+// 而这两样只有 CLI 层有。在引擎层测，测出来的是"会不会抛"，
+// 测不出"抛出来被人读成了扫描崩溃"——而那才是真正让人查错方向的地方。
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-bl-'));
+const runCli = (...args) => spawnSync(process.execPath,
+  [path.join(ROOT, 'bin', 'shipcheck.mjs'), ...args], { encoding: 'utf8' });
+
+const v1Path = path.join(tmpDir, 'v1.json');
+fs.writeFileSync(v1Path, JSON.stringify({ version: 1, entries: {} }));
+const r1 = runCli(BUG, '--baseline', v1Path);
+check('基线挡板：旧版基线被拒，退出码 64（不是 2 —— 2 是环境起不来）',
+  r1.status === 64, `exit=${r1.status} / ${(r1.stderr || '').split('\n').find(Boolean) || ''}`);
+check('基线挡板：重建指令指向本仓库真实存在的文件，且不含 checkup.mjs',
+  /重建：node bin\/shipcheck\.mjs/.test(r1.stderr || '') && !/checkup\.mjs/.test(r1.stderr || ''),
+  (r1.stderr || '').split('\n').filter(l => /重建/.test(l))[0] || '没有重建指令');
+
+const r2 = runCli(BUG, '--baseline', path.join(tmpDir, '不存在.json'));
+check('基线挡板：基线读不出来要报错退出，不许当成"没有基线"继续跑全量',
+  r2.status === 64 && /基线读不出来/.test(r2.stderr || ''),
+  `exit=${r2.status} / ${(r2.stderr || '').split('\n').find(Boolean) || ''}`);
+
+fs.rmSync(tmpDir, { recursive: true, force: true });
+
+// ── 外部检查器适配层（第五组）────────────────────────────────────
+
+// 正则字面量的标志集。漏掉 d（ES2018）或 v（ES2024）的后果只是"判不了"
+// （退回 null），从不误判 —— 但这一条仍要锁：两处判据（literalType 和 regTest）
+// 用的是同一份 RE_FLAGS，谁把它改窄了，这里就该红。
+const flagCases = [
+  ['/abc/', 'RegExp'], ['/abc/g', 'RegExp'], ['/abc/gi', 'RegExp'],
+  ['/abc/d', 'RegExp'], ['/abc/v', 'RegExp'], ['/abc/dgimsuyv', 'RegExp'],
+  ['/a/d.test(s)', 'boolean'], ['/a/v.test(s)', 'boolean'],
+  // 反方向：除法链不能被结尾的字母骗成正则
+  ['a / b', null], ['a / b / d', null],
+];
+const badFlags = flagCases.filter(([src, want]) => literalType(src) !== want)
+  .map(([src, want]) => `${src}→${literalType(src)}(期望${want})`);
+check('正则标志集：d/v 认得出，除法链不误判', badFlags.length === 0, badFlags.join(' | '));
+
+// shim 绕路：解析的是别人写的 .cmd，形状会变。
+// 用真实的 npx.cmd 验，没有就跳过 —— 不能因为别人机器没装 npm 就红。
+const npxCmd = path.join(path.dirname(process.execPath), 'npx.cmd');
+if (fs.existsSync(npxCmd)) {
+  const t = shimTarget(npxCmd);
+  check('shim 绕路：能从真实 npx.cmd 里解析出可执行的入口',
+    !!t && fs.existsSync(t.file) && t.args.length > 0 && fs.existsSync(t.args[0]),
+    t ? `${path.basename(t.file)} + ${t.args.map(a => path.basename(a)).join(',')}` : '返回 null');
+  check('shim 绕路：换过路必须说得出换到哪去了（不许悄悄换）',
+    !!t && /改走/.test(t.route || ''), t ? t.route : 'null');
+} else {
+  check('shim 绕路：这台机器没有 npx.cmd，跳过', true, 'skipped');
+}
+check('shim 绕路：路径不存在时返回 null，不抛',
+  shimTarget(path.join(os.tmpdir(), 'definitely-no-such-shim.cmd')) === null);
+
+// stderr 归因。① ② 两档依赖试写探针，③ 档依赖"探针说能写"，
+// 而**没给探针时绝不许声称试写成功** —— 那是假话，会把人引去查 npm 缓存，
+// 而真相是环境不让写。
+const EPERM_S = 'npm error code EPERM\nnpm error syscall mkdir\nnpm error path C:\\Windows\\System32\\nope\n';
+check('stderr 归因：目标和对照片都写不了 → 指向"这个进程本身写不了"',
+  /这个进程本身写不了文件/.test(stderrHint(EPERM_S, () => ({ ok: false, code: 'EPERM', control: { ok: false, code: 'EPERM' } }))));
+check('stderr 归因：只有目标目录写不了 → 指向"换个 cache 位置"',
+  /那个目录不可写/.test(stderrHint(EPERM_S, () => ({ ok: false, code: 'EACCES', control: { ok: true } }))));
+const hvProbe = stderrHint(EPERM_S, () => ({ ok: true }));
+check('stderr 归因：探针说能写，才可以说"试写成功、权限没问题"',
+  /试写是成功的/.test(hvProbe) && /权限本身没问题/.test(hvProbe));
+const noProbe = stderrHint(EPERM_S);
+check('stderr 归因：没做试写时不许说"试写成功"（这是假话）',
+  !/试写是成功的/.test(noProbe) && !/权限本身没问题/.test(noProbe) && /没有做试写/.test(noProbe),
+  noProbe.slice(0, 80));
+check('stderr 归因：认不出来的 stderr 一个字都不说（不许硬猜）',
+  stderrHint('some random error') === '' && stderrHint('') === '');
+
+console.log('');
+console.log(failed === 0 ? `自测通过（共 ${total} 条断言）` : `自测失败：${failed}/${total} 条断言没过`);
+process.exit(failed === 0 ? 0 : 1);

@@ -1,0 +1,17 @@
+{
+  "name": "shipcheck",
+  "version": "0.1.0",
+  "description": "上线前工程化体检：确定性扫描，不调用模型，同一份输入永远给同一份输出",
+  "type": "module",
+  "bin": {
+    "shipcheck": "bin/shipcheck.mjs",
+    "shipcheck-mcp": "bin/shipcheck-mcp.mjs"
+  },
+  "scripts": {
+    "test": "node bin/selftest.mjs",
+    "check": "node bin/shipcheck.mjs"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT",
+  "private": true
+}
