@@ -91,6 +91,65 @@ check('无界缓存：模块级纯缓存是 medium（写入点不在请求处理
   void run;
   fs.rmSync(probeDir, { recursive: true, force: true });
 }
+
+// ── 2026-12-13：四处"上一轮修好了、但自测没测"的行为，各锁一条 ────────
+//
+// 共同点很刺眼：**自测全绿的同时，这四条在坏**。
+//   ① 写入点在模块顶层 → 调了 scopeIdx.innermost（方法根本不存在）→ TypeError
+//      → 整条规则抛错 → 灯板照旧显示"0 条"绿油油
+//   ② `new Map([[...]])` 括号非空 → 不进候选 → 报 0 条（最典型的字典式噪音源看不见）
+//   ③ `X[k]` 纯读被当成写入 → 判 high 且文案谎报"被写入（req.body）"，一个字节没写
+//   ④ `X[k] = v` 才是写入 → 必须 high
+//
+// 所以每条都要锁两件事：**档位对不对**，以及**规则有没有崩**。
+// 只数"有没有命中"是不够的 —— 规则抛错时结果是空数组，`length >= 1` 会红，
+// 但如果哪天有人把断言写成 `!some(high)`，崩溃就会伪装成"没有高危"。所以
+// ruleErrors 单独查一次，崩溃直接判失败，不给它混进"0 条"的机会。
+{
+  const cases = [
+    {
+      name: '无界缓存：写入点在模块顶层不许崩（方法名写错一个字就必崩）',
+      src: ['const CAT_MAP = new Map();', "CAT_MAP.set('114', '小毛刷');",
+        'export function n1(id) { return CAT_MAP.get(id); }'].join('\n'),
+      want: 'medium',
+    },
+    {
+      name: '无界缓存：new Map([[...]]) 要进候选（漏了等于最典型的噪音源看不见）',
+      src: ["const CAT_MAP = new Map([['114', '小毛刷'], ['225', '牙科镊']]);",
+        'export function n2(id) { return CAT_MAP.get(id); }'].join('\n'),
+      want: 'medium',
+    },
+    {
+      name: '无界缓存：方括号纯读不算写入（原来谎报"被写入"并判 high）',
+      src: ['const CAT_MAP = new Map();',
+        'app.post("/n", (req, res) => { const v = CAT_MAP[req.body.id]; res.json({ v }); });'].join('\n'),
+      want: 'medium',
+    },
+    {
+      name: '无界缓存：方括号赋值才算写入（X[k] = v 必须 high）',
+      src: ['const hitsMap = new Map();',
+        'app.post("/h", (req, res) => { hitsMap[req.body.id] = (hitsMap[req.body.id] || 0) + 1; res.json({ ok: 1 }); });'].join('\n'),
+      want: 'high',
+    },
+  ];
+  const d = fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'shipcheck-uc2-'));
+  for (const [i, c] of cases.entries()) {
+    const f = path.join(d, `case${i}.js`);
+    fs.writeFileSync(f, c.src);
+    let got = [], ruleErrs = [], thrown = null;
+    try {
+      const r = await scan([f]);
+      got = r.all.filter(x => x.rule === 'unbounded-cache');
+      ruleErrs = (r.ruleErrors || []).filter(e => e.rule === 'unbounded-cache');
+    } catch (e) { thrown = e; }
+    const okBit = !thrown && ruleErrs.length === 0 && got.length >= 1 && got.every(x => x.severity === c.want);
+    check(c.name, okBit,
+      thrown ? `抛出 ${thrown.message}`
+        : ruleErrs.length ? `规则抛错 ${ruleErrs[0].message}`
+          : (got.map(x => x.severity).join(' | ') || '0 条'));
+  }
+  fs.rmSync(d, { recursive: true, force: true });
+}
 check('巨型函数被抓到', bug.findings.some(f => f.rule === 'runaway-function'));
 
 const clean = await scan([CLEAN]);
