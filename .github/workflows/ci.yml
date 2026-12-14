@@ -36,27 +36,35 @@ jobs:
       # 不 grep 具体文案 —— 这一处高危（lib/external.mjs:158 遍历 PATH 时
       # 跳过无权限目录，失败没留痕）哪天被修掉，文案会从"不阻断发布，但 1 处…"
       # 变成"没扫出问题"，grep 死文案就把 CI 变成了"不许改进"。
+      #
+      # `out=$(…) || code=$?` 这个写法是必须的，不是啰嗦：
+      # Actions 用 `bash -e -o pipefail` 跑脚本，`-e` 下命令返回非零会**立即退出**，
+      # 所以写成 `out=$(…); code=$?` 时，node 一旦 exit≠0，`code=$?` 那行根本执行不到，
+      # 后面的判据全被跳过，日志里只剩一句 "Process completed with exit code 1"。
+      # 第一版就是这么红的，而且本地跑不出来 —— 本地 bash 没有 -e。
       - name: 扫自己（必须跑得完、退出码 0）
         run: |
-          set -o pipefail
-          out=$(node bin/shipcheck.mjs . --quiet)
-          code=$?
+          code=0
+          out=$(node bin/shipcheck.mjs . --quiet) || code=$?
           echo "$out"
           [ -n "$out" ] || { echo "::error::--quiet 一个字都没输出"; exit 1; }
           [ "$code" = "0" ] || { echo "::error::扫自己退出码 $code（0 阻断时应当是 0）"; exit 1; }
 
       # 两份样本是这个工具的回归集，走的是 CLI 而不是库（自测走库）。
-      # 这里同时锁退出码语义：有 critical 必须 1，干净必须 0 —— 这是给 CI 用的接口。
-      - name: 样本：该报的必须 exit 1 且说"不能上线"
+      # 这里同时锁退出码语义：有 critical 必须 1，干净必须 0 —— 这是给 CI 用的接口，
+      # 不是给人看的文字，所以必须机器可判。
+      - name: 样本：该报的必须 exit 1 且说「不能上线」
         run: |
-          out=$(node bin/shipcheck.mjs fixtures/bug-sample.mjs --quiet); code=$?
+          code=0
+          out=$(node bin/shipcheck.mjs fixtures/bug-sample.mjs --quiet) || code=$?
           echo "$out"
           [ "$code" = "1" ] || { echo "::error::bug-sample 该 exit 1（含 1 处 critical），实际 $code"; exit 1; }
           case "$out" in *"不能上线"*) ;; *) echo "::error::结论行没说「不能上线」"; exit 1;; esac
 
       - name: 样本：不该报的必须 exit 0 且 0 处
         run: |
-          out=$(node bin/shipcheck.mjs fixtures/clean-sample.mjs --quiet); code=$?
+          code=0
+          out=$(node bin/shipcheck.mjs fixtures/clean-sample.mjs --quiet) || code=$?
           echo "$out"
           [ "$code" = "0" ] || { echo "::error::clean-sample 该 exit 0，实际 $code"; exit 1; }
           case "$out" in *"没扫出问题"*) ;; *) echo "::error::干净样本却被报了问题：$out"; exit 1;; esac
