@@ -1,5 +1,7 @@
 # shipcheck
 
+[![ci](https://github.com/chickenboy-jyc/ruanjianjiance/actions/workflows/ci.yml/badge.svg)](https://github.com/chickenboy-jyc/ruanjianjiance/actions/workflows/ci.yml)
+
 上线前工程化体检。**确定性扫描器，不调用任何模型。**
 
 同一份代码，跑两次结果必须完全一样。做不到这一点的检查工具，不能用来判断"能不能上线"。
