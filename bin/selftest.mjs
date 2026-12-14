@@ -314,6 +314,38 @@ check('外部隔离：检查器没装时必须说"没查成"，绝不许说"0 �
 check('外部隔离：检查器没装时退出码依然只由确定性规则决定',
   noPath.status === extOff.status, `没装=${noPath.status} / 不带=${extOff.status}`);
 
+// 上面那条"把 PATH 清空"的测法有个隐患：它测的是**环境能不能藏住检查器**，
+// 不是文案对不对。换台机器（比如 node 目录旁边就有 npx.cmd）它可能照样跑通，
+// 于是断言假红 —— 把稳健性押在环境上，正是这个仓库反对的做法。
+// 所以文案另用纯函数直接测，一行环境都不依赖。
+{
+  const { renderExternalText, renderExternalQuiet } = await import('../lib/external-report.mjs');
+
+  const notChecked = renderExternalText({ ok: false, reason: '这台机器上既没有装它，也没有 npx' });
+  check('文案：没查成时必须同时给出"没查成"和"这不是没问题"，且不许出现"0 条 error"',
+    /没查成/.test(notChecked) && /这不是「没问题」/.test(notChecked) && !/→ 0 条 error/.test(notChecked),
+    notChecked.split('\n').filter(l => /没查成|这不是/.test(l))[0] || '(无)');
+
+  const ranClean = renderExternalText({ ok: true, scannedFiles: 12, rulesLoaded: 96, diagnostics: [] });
+  check('文案：真跑通且 0 条时，才可以说 0 条 —— 并且要标明是检查器的结论、不是本工具的判定',
+    /→ 0 条 error，0 条 warning/.test(ranClean) && /不是本工具的判定/.test(ranClean),
+    ranClean.split('\n').filter(l => /0 条 error|不是本工具/.test(l))[0] || '(无)');
+
+  // 这一条最容易被写反：有 error 时如果文案还写"不计入结论"没错，
+  // 但绝不能把 error 数算进"这条命令的结论"里。
+  const ranErr = renderExternalText({
+    ok: true, scannedFiles: 3, rulesLoaded: 96,
+    diagnostics: [{ severity: 'high', file: '/x/a.mjs', line: 7, rule: 'oxlint/no-dupe-keys', message: '重复键' }],
+  });
+  check('文案：有 error 时明确标出条数，并再次声明不计入结论',
+    /→ 1 条 error/.test(ranErr) && /不计入结论/.test(ranErr) && /a\.mjs:7/.test(ranErr),
+    ranErr.split('\n').filter(l => /error/.test(l))[0] || '(无)');
+
+  check('文案：--quiet 下没查成也必须说出来，不许静默省略',
+    /没查成/.test(renderExternalQuiet({ ok: false, reason: 'x' }))
+    && /不计入结论/.test(renderExternalQuiet({ ok: true, diagnostics: [1, 2] })));
+}
+
 console.log('');
 console.log(failed === 0 ? `自测通过（共 ${total} 条断言）` : `自测失败：${failed}/${total} 条断言没过`);
 process.exit(failed === 0 ? 0 : 1);

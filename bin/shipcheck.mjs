@@ -62,7 +62,9 @@ const HELP = `shipcheck ${VERSION} — 上线前工程化体检（确定性扫�
 //     "今天 oxlint 心情不同"写成"已知问题"）
 //
 // 一句话：它可以被看见，但不能被引用。
-const EXT_LINE = '─'.repeat(72);
+// 渲染放在独立模块里（lib/external-report.mjs）：纯字符串拼装，能单独测文案。
+// 不塞进 lib/report.mjs —— 那是确定性输出层，而外部检查器随环境变，物理隔开比注释可靠。
+import { renderExternalText, renderExternalQuiet } from '../lib/external-report.mjs';
 
 async function runExternalSection(target) {
   // 动态 import：没开 --external 的路径上，连这个模块都不加载。
@@ -83,41 +85,6 @@ async function runExternalSection(target) {
   }
 }
 
-function renderExternalText(ext) {
-  const out = [];
-  out.push('');
-  out.push(EXT_LINE);
-  out.push('外部检查器（oxlint）  ★ 这一节不计入结论，不影响退出码');
-  out.push(EXT_LINE);
-  if (!ext.ok) {
-    // 这两句必须分开写。"没查"和"没事"是相反的结论。
-    out.push(`没查成：${ext.reason || '未知原因'}`);
-    out.push('');
-    out.push('这不是「没问题」，是这一类检查根本没做。');
-    return out.join('\n');
-  }
-  const diags = ext.diagnostics || [];
-  const errs = diags.filter(d => d.severity === 'high');
-  const warns = diags.filter(d => d.severity !== 'high');
-  out.push(`扫了 ${ext.scannedFiles} 个文件 / ${ext.rulesLoaded ?? '?'} 条规则`
-    + ` → ${errs.length} 条 error，${warns.length} 条 warning`);
-  const show = [...errs, ...warns].slice(0, 8);
-  // 检查器回的是绝对路径，直接打出来一屏全是 C:\Users\...
-  // 转成相对 cwd —— 与上面确定性规则的输出口径一致，人才能对得上。
-  const rel = (p) => {
-    const s = String(p || '');
-    const cwd = process.cwd();
-    return s.startsWith(cwd) ? path.relative(cwd, s).replace(/\\/g, '/') : s;
-  };
-  for (const d of show) {
-    const tag = d.severity === 'high' ? 'error  ' : 'warning';
-    out.push(`  ${tag} ${rel(d.file)}:${d.line}  ${d.rule}`);
-    if (d.message) out.push(`          ${d.message}`);
-  }
-  if (diags.length > show.length) out.push(`  …… 另有 ${diags.length - show.length} 条未展开`);
-  if (!diags.length) out.push('  （0 条 —— 这是检查器给出的结论，不是本工具的判定）');
-  return out.join('\n');
-}
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
@@ -195,7 +162,7 @@ async function main() {
   } else if (o.quiet) {
     console.log(res.verdict.line);
     // --quiet 下也只多两行：跑了没有、多少条。不塞细节，但绝不隐瞒"没查成"。
-    if (ext) console.log(ext.ok ? `外部检查器（不计入结论）：${(ext.diagnostics || []).length} 条` : `外部检查器没查成（不计入结论）：${ext.reason}`);
+    if (ext) console.log(renderExternalQuiet(ext));
   } else {
     console.log(renderText(res.findings, meta));
     if (ext) console.log(renderExternalText(ext));
