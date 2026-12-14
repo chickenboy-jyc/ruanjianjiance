@@ -239,6 +239,81 @@ check('stderr 归因：没做试写时不许说"试写成功"（这是假话）'
 check('stderr 归因：认不出来的 stderr 一个字都不说（不许硬猜）',
   stderrHint('some random error') === '' && stderrHint('') === '');
 
+// ── 外部检查器的隔离（第六组）────────────────────────────────────
+//
+// 这一组锁的不是"检查器跑得对不对"，是"它有没有越界"。
+// 越界的后果比不接更坏：一份"加不加 --external 结论会变"的体检报告，
+// 没法进 CI，也没法当证据 —— 而它本来就是为了当证据才存在的。
+//
+// 四条一起才成立：
+//   ① 退出码不受影响（否则 CI 里会随环境变红）
+//   ② summary 不受影响（否则"8 处/阻断 1"变成看不出来的变量）
+//   ③ findings 里不能出现外部规则（否则它已经进了结论）
+//   ④ 没装时必须说"没查成"，不许说"0 条"（否则"没查"被读成"没事"）
+
+const extOn = runCli(BUG, '--external');
+const extOff = runCli(BUG);
+check('外部隔离：加不加 --external，退出码必须相同（能进 CI 的前提）',
+  extOn.status === extOff.status, `带=${extOn.status} / 不带=${extOff.status}`);
+
+// 上一条有个盲区，必须单补：bug-sample 内部本来就 exit 1，
+// 外部再加多少条都"看不出来"。要验出"外部污染退出码"，得用
+// **内部 0 阻断 + 外部有诊断** 的样本 —— 否则这条断言是假的。
+// 用临时目录写，不塞进 fixtures：那里是"已知 bug 的样本集"，语义不同。
+const extTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-ext-'));
+const warnFile = path.join(extTmp, 'warn-only.mjs');
+// 一个没人用的局部变量：本仓库 5 条规则全都不管它，
+// 外部检查器会报一条（no-unused-vars）。正好造出"内部 0 / 外部 ≥1"。
+fs.writeFileSync(warnFile, 'const neverUsed = 1;\nexport const ok = () => 42;\n');
+const warnOff = runCli(warnFile);
+const warnOn = runCli(warnFile, '--external');
+check('外部隔离：内部 0 阻断时，外部有诊断也不许把退出码抬起来',
+  warnOff.status === 0 && warnOn.status === 0, `不带=${warnOff.status} / 带=${warnOn.status}`);
+check('外部隔离：那种样本上外部确实报了东西（否则上一条测的是空气）',
+  /→ \d+ 条 error，\d+ 条 warning/.test(warnOn.stdout) && !/→ 0 条 error，0 条 warning/.test(warnOn.stdout),
+  (warnOn.stdout || '').split('\n').filter(l => /→ /.test(l))[0] || '(没有统计行)');
+fs.rmSync(extTmp, { recursive: true, force: true });
+
+// 行为测试只能覆盖"这次跑出来的那个 severity"。要挡住"有人把 ext 写进退出码"
+// 这件事本身，还得直接看那一行。
+const cliSrc = fs.readFileSync(path.join(ROOT, 'bin', 'shipcheck.mjs'), 'utf8');
+const exitLines = cliSrc.split('\n')
+  .filter(l => !l.trim().startsWith('//') && /process\.exit\(/.test(l));
+check('外部隔离：退出码表达式里不许出现 ext（行为测试覆盖不到所有 severity）',
+  exitLines.length > 0 && exitLines.every(l => !/\bext\b/.test(l)),
+  exitLines.map(l => l.trim()).join(' | ').slice(0, 180));
+
+const extJsonOn = runCli(BUG, '--json', '--external');
+const extJsonOff = runCli(BUG, '--json');
+let jOn = null, jOff = null;
+let jErr = '';
+try { jOn = JSON.parse(extJsonOn.stdout); } catch (e) { jErr = '带 --external：' + e.message; }
+try { jOff = JSON.parse(extJsonOff.stdout); } catch (e) { jErr = '不带：' + e.message; }
+// 上面两个 catch 必须把原因存下来并在断言详情里打出去。
+// 第一版写的是 `catch { /* 下面会红 */ }` —— 空 catch，被本仓库自己的
+// silent-catch 规则当场抓出来（bin/selftest.mjs:289/290）。工具没冤枉我。
+check('外部隔离：--json 下 summary 与不带 --external 时逐字段相同',
+  !!jOn && !!jOff && JSON.stringify(jOn.summary) === JSON.stringify(jOff.summary),
+  jErr || (jOn && jOff ? `带=${JSON.stringify(jOn.summary)} / 不带=${JSON.stringify(jOff.summary)}` : 'JSON 解析失败'));
+check('外部隔离：findings 里不许出现外部检查器的规则（出现即进结论）',
+  !!jOn && !JSON.stringify(jOn.findings || []).includes('oxlint'),
+  jErr || (jOn ? `findings 条数=${(jOn.findings || []).length}` : 'JSON 解析失败'));
+check('外部隔离：external 走独立字段，且能看出跑了多少条',
+  !!jOn && jOn.external && typeof jOn.external.ok === 'boolean',
+  jErr || (jOn && jOn.external ? `ok=${jOn.external.ok}` : '没有 external 字段'));
+
+// 把 PATH 清空来模拟"这台机器没装检查器、也没有 npx"。
+// 这是唯一能稳定复现的分支 —— 本机装了 oxlint，所以"正常跑通"那条反而
+// 只能靠环境，而"没装"这条必须永远可测。
+const noPath = spawnSync(process.execPath,
+  [path.join(ROOT, 'bin', 'shipcheck.mjs'), BUG, '--external'],
+  { encoding: 'utf8', env: { ...process.env, PATH: '' } });
+check('外部隔离：检查器没装时必须说"没查成"，绝不许说"0 条 / 没问题"（这两句处置相反）',
+  /没查成/.test(noPath.stdout) && !/→ 0 条 error/.test(noPath.stdout) && /根本没做/.test(noPath.stdout),
+  (noPath.stdout || '').split('\n').filter(l => /没查成|0 条|根本没做/.test(l))[0] || '(没有相关输出)');
+check('外部隔离：检查器没装时退出码依然只由确定性规则决定',
+  noPath.status === extOff.status, `没装=${noPath.status} / 不带=${extOff.status}`);
+
 console.log('');
 console.log(failed === 0 ? `自测通过（共 ${total} 条断言）` : `自测失败：${failed}/${total} 条断言没过`);
 process.exit(failed === 0 ? 0 : 1);

@@ -7,17 +7,19 @@
 // 退出码：0 无阻断 / 1 有阻断（critical）/ 64 参数或配置错误（基线读不出来、版本不对）。
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { scan, buildBaseline, VERSION } from '../lib/engine.mjs';
 // BASELINE_VERSION 从 report.mjs 取，不在这里写死一个 2 —— 写死就又多一套口径，
 // 而改引擎时忘了改这里，恰好会表现成"所有基线都被拒"，且看不出是为什么。
 import { renderText, renderJson, renderMarkdown, BASELINE_VERSION } from '../lib/report.mjs';
 
 function parseArgs(argv) {
-  const o = { targets: [], json: false, quiet: false, max: 12, only: null };
+  const o = { targets: [], json: false, quiet: false, max: 12, only: null, external: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--json') o.json = true;
     else if (a === '--quiet') o.quiet = true;
+    else if (a === '--external') o.external = true;
     else if (a === '--out') o.out = argv[++i];
     else if (a === '--md') o.md = argv[++i];
     else if (a === '--baseline') o.baseline = argv[++i];
@@ -42,7 +44,80 @@ const HELP = `shipcheck ${VERSION} — 上线前工程化体检（确定性扫�
   --only <a,b>          只跑指定规则
   --max <n>             每个规则最多展开 n 条
   --quiet               只打结论
+  --external            额外跑一遍外部检查器（oxlint）。**结果不计入结论、不影响退出码**
 `;
+
+// ── 外部检查器（--external）────────────────────────────────────────────
+//
+// 为什么是**可选开关**，而不是默认接进主判定链路：
+//
+// 这个仓库唯一的卖点是「同输入同输出」。外部检查器的版本、装没装、规则集
+// 三样都随机器变 —— 一旦接进主链路，这把尺子就变成"看环境给你什么答案"，
+// 而它存在的意义恰恰是量别人。所以这里的边界是硬的：
+//
+//   · 默认不开（不装任何东西、不联网，行为与之前逐字节相同）
+//   · 开了也**只输出**：不并进 findings、不参与 verdict、不碰退出码
+//   · ok:false 时说"没查成"，绝不说"没问题" —— 这两句的处置方向相反
+//   · 不走基线（基线是给确定性规则用的；给外部结果做基线，等于把
+//     "今天 oxlint 心情不同"写成"已知问题"）
+//
+// 一句话：它可以被看见，但不能被引用。
+const EXT_LINE = '─'.repeat(72);
+
+async function runExternalSection(target) {
+  // 动态 import：没开 --external 的路径上，连这个模块都不加载。
+  // 也顺手保证"零依赖默认路径"这件事不被 external.mjs 的 top-level 副作用破坏。
+  let runExternal, externalIgnoreGlobs;
+  try {
+    ({ runExternal } = await import('../lib/external.mjs'));
+    ({ externalIgnoreGlobs } = await import('../lib/engine.mjs'));
+  } catch (e) {
+    return { ok: false, reason: `适配层加载失败：${e.message}` };
+  }
+  try {
+    // 忽略清单必须传。不传就会扫 node_modules，然后红在别人的代码上，
+    // 而人只会去改自己的项目 —— 比"没查"更坏。
+    return runExternal('oxlint', target, { ignoreGlobs: externalIgnoreGlobs() });
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  }
+}
+
+function renderExternalText(ext) {
+  const out = [];
+  out.push('');
+  out.push(EXT_LINE);
+  out.push('外部检查器（oxlint）  ★ 这一节不计入结论，不影响退出码');
+  out.push(EXT_LINE);
+  if (!ext.ok) {
+    // 这两句必须分开写。"没查"和"没事"是相反的结论。
+    out.push(`没查成：${ext.reason || '未知原因'}`);
+    out.push('');
+    out.push('这不是「没问题」，是这一类检查根本没做。');
+    return out.join('\n');
+  }
+  const diags = ext.diagnostics || [];
+  const errs = diags.filter(d => d.severity === 'high');
+  const warns = diags.filter(d => d.severity !== 'high');
+  out.push(`扫了 ${ext.scannedFiles} 个文件 / ${ext.rulesLoaded ?? '?'} 条规则`
+    + ` → ${errs.length} 条 error，${warns.length} 条 warning`);
+  const show = [...errs, ...warns].slice(0, 8);
+  // 检查器回的是绝对路径，直接打出来一屏全是 C:\Users\...
+  // 转成相对 cwd —— 与上面确定性规则的输出口径一致，人才能对得上。
+  const rel = (p) => {
+    const s = String(p || '');
+    const cwd = process.cwd();
+    return s.startsWith(cwd) ? path.relative(cwd, s).replace(/\\/g, '/') : s;
+  };
+  for (const d of show) {
+    const tag = d.severity === 'high' ? 'error  ' : 'warning';
+    out.push(`  ${tag} ${rel(d.file)}:${d.line}  ${d.rule}`);
+    if (d.message) out.push(`          ${d.message}`);
+  }
+  if (diags.length > show.length) out.push(`  …… 另有 ${diags.length - show.length} 条未展开`);
+  if (!diags.length) out.push('  （0 条 —— 这是检查器给出的结论，不是本工具的判定）');
+  return out.join('\n');
+}
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
@@ -97,14 +172,40 @@ async function main() {
     max: o.max,
   };
 
+  // 外部检查器：跑在**结论之后**。位置本身就是一条约束 ——
+  // 放在 scan 之前，就会有人顺手把它的结果并进 findings；
+  // 放在 exit 之前但读 res.summary，迟早有人让它改退出码。
+  // 这里它拿不到 res，也碰不到 summary。
+  const ext = o.external ? await runExternalSection(o.targets[0]) : null;
+
   const json = renderJson(res.findings, meta);
-  if (o.json) process.stdout.write(json + '\n');
-  else if (o.quiet) console.log(res.verdict.line);
-  else console.log(renderText(res.findings, meta));
+  if (o.json) {
+    // 外部结果走**独立字段**，绝不并进 findings。
+    // 并进 findings 就等于进了 summary、进了 verdict、进了退出码 —— 隔离白做。
+    let payload = json;
+    if (ext) {
+      try {
+        payload = JSON.stringify({ ...JSON.parse(json), external: ext }, null, 2);
+      } catch {
+        // 序列化失败也不能退回"丢掉 external 假装没跑" —— 那是最坏的一种静默。
+        console.error('[外部检查器] 结果无法并入 JSON 输出');
+      }
+    }
+    process.stdout.write(payload + '\n');
+  } else if (o.quiet) {
+    console.log(res.verdict.line);
+    // --quiet 下也只多两行：跑了没有、多少条。不塞细节，但绝不隐瞒"没查成"。
+    if (ext) console.log(ext.ok ? `外部检查器（不计入结论）：${(ext.diagnostics || []).length} 条` : `外部检查器没查成（不计入结论）：${ext.reason}`);
+  } else {
+    console.log(renderText(res.findings, meta));
+    if (ext) console.log(renderExternalText(ext));
+  }
 
   if (o.out) fs.writeFileSync(o.out, json);
   if (o.md) fs.writeFileSync(o.md, renderMarkdown(res.findings, meta));
 
+  // ★ 退出码只看确定性规则。--external 开了也一样 —— 这正是它能被信任的原因：
+  //   一份"加不加外部检查器，退出码都相同"的结论，才可以进 CI。
   process.exit(res.summary.critical > 0 ? 1 : 0);
 }
 

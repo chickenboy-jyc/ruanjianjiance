@@ -107,7 +107,7 @@ PASS  stderr 归因：探针说能写，才可以说"试写成功、权限没问
 PASS  stderr 归因：没做试写时不许说"试写成功"（这是假话）
 PASS  stderr 归因：认不出来的 stderr 一个字都不说（不许硬猜）
 
-自测通过（共 28 条断言）
+自测通过（共 37 条断言）
 ```
 
 这些断言是分三批长出来的，每一条都对应一次真实的错，不是补覆盖率：
@@ -131,6 +131,25 @@ PASS  stderr 归因：认不出来的 stderr 一个字都不说（不许硬猜�
 所以这 4 条每条都同时锁**两件事**：档位对不对，以及**规则有没有崩**——规则抛错时结果是空数组，只看"有没有 high"的话，崩溃会伪装成"没有高危"。
 
 > 这 4 条一开始只加在这个仓库里，`dsh-agent` 那份 vendored 副本一条都没有。同一份代码，一边有断言盯着一边没有，就是**两套口径**——所以后来也搬过去了（那边现在 334 条）。
+
+**2026-12-14，28 → 37**（9 条，`--external` 的隔离）：
+
+这一天给外部检查器接上了 CLI 开关（见第九节），而"接上"这件事最大的风险不是它跑不对，是**它越界**：一份"加不加开关，结论会变"的体检报告，既进不了 CI，也当不了证据。
+
+9 条断言全在锁边界，锁四件事：退出码不变、`summary` 不变、`findings` 里不许出现外部规则、没装时只能说"没查成"。
+
+这 9 条写完**第一版是假的**，变异测试当场打脸：
+
+| 变异 | 第一版结果 | 现在被谁咬住 |
+|---|---|---|
+| 退出码按外部 `high` 诊断抬高 | **全绿，没抓到** | 结构断言（直接读 `process.exit` 那几行，不许出现 `ext`）|
+| 退出码按任意外部诊断抬高 | 全绿 | 行为断言（内部 0 阻断 + 外部有 1 条 warning 的样本）|
+| 外部诊断并进 `findings` | 全绿 | JSON 断言（`findings` 里不许出现 `oxlint`）|
+| 没装时打"0 条"冒充没问题 | 全绿 | 文案断言（必须出现"没查成"且不得出现"→ 0 条 error"）|
+
+第一条为什么必须用结构断言而不是行为断言：行为断言只能覆盖"这次跑出来的那个 severity"。本机 `bug-sample` 的 oxlint 是 0 error / 3 warning，所以任何"只按 high 污染退出码"的改法都能混过去。**要挡住某个改法，得先想到那个改法**——想不全的时候，直接锁那一行代码比赌样本更可靠。
+
+> 顺带被自己的工具抓了一次：这 9 条里我第一版写了两行 `try { JSON.parse(...) } catch { /* 下面会红 */ }` —— 空 catch。`node bin/shipcheck.mjs .` 立刻多报 2 处，`bin/selftest.mjs:289/290`。工具没冤枉我，改完回到 9 处。
 
 - `fixtures/bug-sample.mjs` —— 每处都对应线上真实踩过的形态，必须全部报出来且不降级
 - `fixtures/clean-sample.mjs` —— 全部写对，包括最容易被误报的写法（正则调 `.test`、布尔做 `===`、有 TTL 的缓存、有校验的调用、同名变量跨作用域），必须 **0 处**
@@ -330,7 +349,10 @@ node bin/shipcheck.mjs <原来那个目标> --write-baseline <原来那个基线
 - `no-guard` 是启发式，窗口 10 行，只做人工巡检清单，不计入结论
 - 一次只能覆盖单文件内的作用域。跨文件 exports / 全局注入的变量认不出来，遇到就跳过
 - 目录扫描默认跳过 `node_modules` / `.git` / `out` / `dist` / `_bak_` / `*.bak` / `*.min.js`，另外读 `.shipcheckignore`（一行一个，支持 `*`，`#` 注释）
-- **`lib/external.mjs` 已经实现了，但还没有调用者**（2026-12-11 核对：`bin/` 和 `lib/engine.mjs` 里 grep 不到 `runExternal`）。它能跑通 oxlint（实测 `ok=true / scanned=2 / 3 条诊断`），也自测覆盖了 shim 绕路和 stderr 归因，但报告层没接上，所以命令行里现在还看不到外部检查器的结果。接它需要三件事：CLI 加开关、诊断合进 findings、灯板加一盏。这条是缺口，不是设计
+- **`lib/external.mjs` 接上了，但是可选开关，不进结论**（2026-12-14）。`--external` 会跑一遍 oxlint 并在报告末尾单列一节，标注「不计入结论、不影响退出码」。没装就明说"没查成"。
+  为什么不做成默认开启、也不并进 `findings`：这个仓库唯一的卖点是「同输入同输出」，而检查器的版本、装没装、规则集三样都随机器变。接进主链路，这把尺子就变成"看环境给你什么答案"——而它存在的意义恰恰是量别人。**它可以被看见，但不能被引用。**
+  代价说清楚：外部结果**不走基线**（给非确定性结果做基线，等于把"今天 oxlint 心情不同"写成"已知问题"），也不参与 `--write-baseline`。
+  它值不值这个位置，实测一次就知道（2026-12-14，本仓库自扫）：自研 5 条报 **9 处**，oxlint 另报 **11 处**（`no-unused-vars` 7 / `prefer-string-starts-ends-with` 2 / `no-useless-escape` 1 / `no-new-array` 1），**规则类型零重叠**。两边一个管"业务语义上的后果"，一个管"语言层面的确定规则"，谁也替不了谁。
 
 ---
 
@@ -344,11 +366,19 @@ node bin/shipcheck.mjs a.js --only type-misuse,silent-catch
 node bin/shipcheck.mjs a.js --json --out r.json   # 给 CI / agent 吃
 node bin/shipcheck.mjs a.js --md r.md      # 贴进汇报
 node bin/shipcheck.mjs a.js --quiet        # 只要结论行
+node bin/shipcheck.mjs a.js --external     # 额外跑 oxlint。**不进结论、不改退出码**
 
 # 退出码：0 = 无阻断；1 = 有 critical；2 = 扫描本身失败（环境问题）；64 = 参数/配置错（基线读不出来、版本不对）
 ```
 
 CI 里只拦 `critical`。其余进报表，不进闸门。
+
+`--external` 是**唯一一个不改变退出码的开关**，这不是疏漏，是它的设计前提：一份"加不加它，退出码都一样"的报告，才能既进 CI 又被当证据。加它之后可以做这件事——
+
+```bash
+node bin/shipcheck.mjs src/ --external --json | jq '{summary, ext: .external.summary}'
+# summary 与不加时逐字段相同；外部结果在 .external 里，自己看，不进判定
+```
 
 `2` 和 `64` 分开是有原因的：`2` 说明"这台机器上跑不起来"（oxlint 装不上、目录权限），`64` 说明"你给的参数或文件有问题"（基线路径打错、基线是旧版本）。两者的处置完全相反 —— 前者查环境，后者改命令。合成一个码，人只会去查环境。
 
@@ -363,7 +393,7 @@ bin/selftest.mjs         自测
 lib/scan.mjs             源码底座：屏蔽注释/字符串、括号配对、作用域、表达式边界
 lib/engine.mjs           扫描引擎（CLI 与 MCP 共用同一份，不允许两套实现）
 lib/report.mjs           分级 / 基线指纹 / 文本·JSON·Markdown 三种输出
-lib/external.mjs         外部检查器适配层（oxlint / eslint）。**已实现、无调用者**，见第九节
+lib/external.mjs         外部检查器适配层（oxlint / eslint）。`--external` 才加载，只输出、不进结论，见第九节
 rules/type-misuse.mjs    变量被当成它不可能是的类型用
 rules/silent-catch.mjs   异常被吞掉
 rules/silent-promise.mjs 异步失败被吞掉（没 await 的 Promise 上的空 catch）
