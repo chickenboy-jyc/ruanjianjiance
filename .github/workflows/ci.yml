@@ -1,0 +1,62 @@
+name: ci
+
+# 为什么只跑 Windows：
+# 一批断言按 Windows 路径语义写死 —— 比如 `within(BASE, '..\\runs-probe')`
+# 在 POSIX 上不成立，`npx.cmd` 那两条 shim 断言也只在 Windows 有 .cmd 可解。
+# 把它们改成平台无关，等于把断言改软：测的就不再是"真实机器上会怎样"。
+# 所以宁可只在一个平台上跑真的，也不在两个平台上跑假的。
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      # 28 条断言。改规则后必跑，这里也是每次 push 必跑。
+      - name: 自测
+        run: node bin/selftest.mjs
+
+      # 扫自己：只验"在别人机器上也跑得起来、也给出结论"。
+      # 不 grep 具体文案 —— 这一处高危（lib/external.mjs:158 遍历 PATH 时
+      # 跳过无权限目录，失败没留痕）哪天被修掉，文案会从"不阻断发布，但 1 处…"
+      # 变成"没扫出问题"，grep 死文案就把 CI 变成了"不许改进"。
+      - name: 扫自己（必须跑得完、退出码 0）
+        run: |
+          set -o pipefail
+          out=$(node bin/shipcheck.mjs . --quiet)
+          code=$?
+          echo "$out"
+          [ -n "$out" ] || { echo "::error::--quiet 一个字都没输出"; exit 1; }
+          [ "$code" = "0" ] || { echo "::error::扫自己退出码 $code（0 阻断时应当是 0）"; exit 1; }
+
+      # 两份样本是这个工具的回归集，走的是 CLI 而不是库（自测走库）。
+      # 这里同时锁退出码语义：有 critical 必须 1，干净必须 0 —— 这是给 CI 用的接口。
+      - name: 样本：该报的必须 exit 1 且说"不能上线"
+        run: |
+          out=$(node bin/shipcheck.mjs fixtures/bug-sample.mjs --quiet); code=$?
+          echo "$out"
+          [ "$code" = "1" ] || { echo "::error::bug-sample 该 exit 1（含 1 处 critical），实际 $code"; exit 1; }
+          case "$out" in *"不能上线"*) ;; *) echo "::error::结论行没说「不能上线」"; exit 1;; esac
+
+      - name: 样本：不该报的必须 exit 0 且 0 处
+        run: |
+          out=$(node bin/shipcheck.mjs fixtures/clean-sample.mjs --quiet); code=$?
+          echo "$out"
+          [ "$code" = "0" ] || { echo "::error::clean-sample 该 exit 0，实际 $code"; exit 1; }
+          case "$out" in *"没扫出问题"*) ;; *) echo "::error::干净样本却被报了问题：$out"; exit 1;; esac
